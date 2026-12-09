@@ -58,6 +58,10 @@ textarea{font:13px var(--mono);min-height:110px;resize:vertical}
 .bar{height:8px;background:var(--panel2);border-radius:99px;overflow:hidden}
 .bar i{display:block;height:100%;width:0;background:var(--acc);transition:width .08s}
 .bar.rxb i{background:var(--ok)}
+.voicefx{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+.vrow{display:flex;gap:6px}
+.vbtn{flex:1;padding:9px 4px;border-radius:9px;border:1px solid var(--line);background:var(--panel2);color:var(--txt);font:600 13px inherit;cursor:pointer}
+.vbtn.on{background:var(--acc);color:#1a1006;border-color:var(--acc)}
 .toggle{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 0}
 .switch{position:relative;width:50px;height:30px;flex:none}
 .switch input{opacity:0;width:0;height:0}
@@ -194,6 +198,15 @@ footer{color:var(--mut);font-size:12px;text-align:center;margin-top:18px}
       </div>
       <div class="toggle"><div><b>Mains libres</b><div class="small mut">Micro ouvert en continu, comme un appel</div></div>
         <label class="switch"><input type="checkbox" id="handsFree"><span></span></label></div>
+      <div class="voicefx">
+        <div class="small mut" style="margin-bottom:6px">Masquer ma voix</div>
+        <div class="vrow" id="voiceRow">
+          <button class="vbtn on" data-voice="normale">Normale</button>
+          <button class="vbtn" data-voice="grave">Grave</button>
+          <button class="vbtn" data-voice="aigue">Aiguë</button>
+          <button class="vbtn" data-voice="robot">Robot</button>
+        </div>
+      </div>
       <button class="btn sec hidden" id="btnUnmute">Activer le son</button>
     </div>
     <div class="card">
@@ -370,15 +383,85 @@ function beep(seq) { // seq: [[fréquence, durée ms], ...]
 }
 const sndStart = () => beep([[1200, 50]]), sndRoger = () => beep([[1500, 70], [1000, 90]]), sndJoin = () => beep([[880, 90], [1320, 120]]);
 
+/* Déphaseur de hauteur « Jungle » (deux lignes à retard modulées, fondu croisé).
+   Adapté de l'exemple Web Audio de Chrome (domaine public). Décale la voix
+   vers le grave ou l'aigu sans la ralentir → la vraie voix n'est plus reconnaissable. */
+const JG = {dt: 0.1, ft: 0.05, bt: 0.1};
+function jgFade(ac, active, fade) {
+  const l1 = active * ac.sampleRate, l2 = (active - 2 * fade) * ac.sampleRate, L = Math.floor(l1 + l2), fl = fade * ac.sampleRate;
+  const b = ac.createBuffer(1, L, ac.sampleRate), p = b.getChannelData(0);
+  for (let i = 0; i < l1; i++) p[i] = i < fl ? Math.sqrt(i / fl) : (i >= l1 - fl ? Math.sqrt(1 - (i - (l1 - fl)) / fl) : 1);
+  return b;
+}
+function jgDelay(ac, active, fade, up) {
+  const l1 = active * ac.sampleRate, l2 = (active - 2 * fade) * ac.sampleRate, L = Math.floor(l1 + l2), b = ac.createBuffer(1, L, ac.sampleRate), p = b.getChannelData(0);
+  for (let i = 0; i < l1; i++) p[i] = up ? (l1 - i) / L : i / l1;
+  return b;
+}
+function Jungle(ac) {
+  this.ac = ac; this.input = ac.createGain(); this.output = ac.createGain();
+  const down = jgDelay(ac, JG.bt, JG.ft, false), up = jgDelay(ac, JG.bt, JG.ft, true);
+  const m = [ac.createBufferSource(), ac.createBufferSource(), ac.createBufferSource(), ac.createBufferSource()];
+  m[0].buffer = m[1].buffer = down; m[2].buffer = m[3].buffer = up; m.forEach(s => s.loop = true);
+  const mg = [ac.createGain(), ac.createGain(), ac.createGain(), ac.createGain()];
+  mg[2].gain.value = 0; mg[3].gain.value = 0;
+  m.forEach((s, i) => s.connect(mg[i]));
+  const g1 = ac.createGain(), g2 = ac.createGain(), d1 = ac.createDelay(), d2 = ac.createDelay();
+  mg[0].connect(g1); mg[2].connect(g1); mg[1].connect(g2); mg[3].connect(g2);
+  g1.connect(d1.delayTime); g2.connect(d2.delayTime);
+  const f = [ac.createBufferSource(), ac.createBufferSource()], fb = jgFade(ac, JG.bt, JG.ft);
+  f[0].buffer = f[1].buffer = fb; f.forEach(s => s.loop = true);
+  const x1 = ac.createGain(), x2 = ac.createGain(); x1.gain.value = 0; x2.gain.value = 0;
+  f[0].connect(x1.gain); f[1].connect(x2.gain);
+  this.input.connect(d1); this.input.connect(d2);
+  d1.connect(x1); d2.connect(x2); x1.connect(this.output); x2.connect(this.output);
+  const t = ac.currentTime + 0.05, t2 = t + JG.bt - JG.ft;
+  m[0].start(t); m[2].start(t); f[0].start(t); m[1].start(t2); m[3].start(t2); f[1].start(t2);
+  this.mg = mg; this.g1 = g1; this.g2 = g2;
+}
+Jungle.prototype.setPitchOffset = function (mult) {
+  const up = mult > 0;
+  this.mg[0].gain.value = up ? 0 : 1; this.mg[1].gain.value = up ? 0 : 1;
+  this.mg[2].gain.value = up ? 1 : 0; this.mg[3].gain.value = up ? 1 : 0;
+  const d = JG.dt * Math.abs(mult);
+  this.g1.gain.setTargetAtTime(0.5 * d, this.ac.currentTime, 0.01);
+  this.g2.gain.setTargetAtTime(0.5 * d, this.ac.currentTime, 0.01);
+};
+
 async function getMic() {
-  if (st.stream) return;
-  st.stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}, video: false});
-  st.mic = st.stream.getAudioTracks()[0]; st.mic.enabled = false;
+  if (st.rawStream) return;
+  st.rawStream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}, video: false});
   const ac = audioCtx();
-  if (ac) { try { const src = ac.createMediaStreamSource(st.stream); st.analyser = ac.createAnalyser(); st.analyser.fftSize = 512; src.connect(st.analyser); } catch (e) {} }
+  if (!ac) { st.stream = st.rawStream; st.mic = st.rawStream.getAudioTracks()[0]; st.mic.enabled = false; return; } // repli sans traitement
+  st.src = ac.createMediaStreamSource(st.rawStream);
+  st.voiceIn = ac.createGain();
+  st.jungle = new Jungle(ac);
+  st.ring = ac.createGain(); st.ringOsc = ac.createOscillator(); st.ringOsc.type = "sine"; st.ringOsc.frequency.value = 50; st.ringOsc.connect(st.ring.gain); st.ringOsc.start();
+  st.gate = ac.createGain(); st.gate.gain.value = 0; // micro fermé (push-to-talk)
+  st.analyser = ac.createAnalyser(); st.analyser.fftSize = 512;
+  st.dest = ac.createMediaStreamDestination();
+  st.src.connect(st.voiceIn);
+  st.gate.connect(st.analyser); st.gate.connect(st.dest);
+  applyVoice(st.voice || "normale");
+  st.stream = st.dest.stream; st.mic = st.dest.stream.getAudioTracks()[0]; st.mic.enabled = true; // la coupure se fait par st.gate
+}
+function applyVoice(name) {
+  st.voice = name;
+  document.querySelectorAll(".vbtn").forEach(b => b.classList.toggle("on", b.dataset.voice === name));
+  if (!st.voiceIn) return;
+  [st.voiceIn, st.jungle.output, st.ring].forEach(n => { try { n.disconnect(); } catch (e) {} });
+  if (name === "grave") { st.jungle.setPitchOffset(-0.55); st.voiceIn.connect(st.jungle.input); st.jungle.output.connect(st.gate); }
+  else if (name === "aigue") { st.jungle.setPitchOffset(0.5); st.voiceIn.connect(st.jungle.input); st.jungle.output.connect(st.gate); }
+  else if (name === "robot") { st.jungle.setPitchOffset(-0.2); st.voiceIn.connect(st.jungle.input); st.jungle.output.connect(st.ring); st.ring.connect(st.gate); }
+  else { st.voiceIn.connect(st.gate); } // normale
+}
+function micGate(on) {
+  st.transmitting = on;
+  if (st.gate) st.gate.gain.setTargetAtTime(on ? 1 : 0, st.ac.currentTime, 0.008);
+  else if (st.mic) st.mic.enabled = on;
 }
 function meterLoop() {
-  if (st.analyser) { const a = new Uint8Array(st.analyser.fftSize); st.analyser.getByteTimeDomainData(a); let s = 0; for (const x of a) { const y = (x - 128) / 128; s += y * y; } const rms = Math.sqrt(s / a.length); $("#meterTx").style.width = (st.mic && st.mic.enabled ? Math.min(100, rms * 400) : 0) + "%"; }
+  if (st.analyser) { const a = new Uint8Array(st.analyser.fftSize); st.analyser.getByteTimeDomainData(a); let s = 0; for (const x of a) { const y = (x - 128) / 128; s += y * y; } const rms = Math.sqrt(s / a.length); $("#meterTx").style.width = (st.transmitting ? Math.min(100, rms * 400) : 0) + "%"; }
   st.rafId = requestAnimationFrame(meterLoop);
 }
 
@@ -505,14 +588,14 @@ function micError(e) { toast(e && e.name === "NotAllowedError" ? "Micro refusé 
 function setTalk(on) {
   if (st.handsFree || !st.mic) return;
   if (on === st.talking) return;
-  st.talking = on; st.mic.enabled = on;
+  st.talking = on; micGate(on);
   const b = $("#ptt"); b.classList.toggle("on", on); b.innerHTML = on ? "EN ÉMISSION" : "APPUIE<br>POUR PARLER";
   send({t: "ptt", on}); if (navigator.vibrate) navigator.vibrate(on ? 25 : 15);
 }
 function applyMode() {
   const b = $("#ptt");
-  if (st.handsFree) { st.mic && (st.mic.enabled = true); b.classList.add("free"); b.classList.remove("on"); b.innerHTML = "MICRO<br>OUVERT"; send({t: "ptt", on: true}); }
-  else { st.mic && (st.mic.enabled = false); st.talking = false; b.classList.remove("free", "on"); b.innerHTML = "APPUIE<br>POUR PARLER"; send({t: "ptt", on: false}); }
+  if (st.handsFree) { micGate(true); b.classList.add("free"); b.classList.remove("on"); b.innerHTML = "MICRO<br>OUVERT"; send({t: "ptt", on: true}); }
+  else { micGate(false); st.talking = false; b.classList.remove("free", "on"); b.innerHTML = "APPUIE<br>POUR PARLER"; send({t: "ptt", on: false}); }
 }
 function setRx(on) { const r = $("#rxInd"); r.classList.toggle("live", on); $("#rxText").textContent = on ? st.peer + " parle" : "silence"; }
 function addMsg(text, who) { const d = document.createElement("div"); d.className = "msg " + (who === "me" ? "me" : who === "sys" ? "sys" : ""); d.textContent = text; const c = $("#chat"); c.append(d); c.scrollTop = c.scrollHeight; }
@@ -561,9 +644,11 @@ function resetAll() {
   try { if (st.dc) st.dc.close(); } catch (e) {}
   try { if (st.pc) st.pc.close(); } catch (e) {}
   if (st.stream) st.stream.getTracks().forEach(t => t.stop());
+  if (st.rawStream) st.rawStream.getTracks().forEach(t => t.stop());
+  try { if (st.ringOsc) st.ringOsc.stop(); } catch (e) {}
   try { if (st.wake) st.wake.release(); } catch (e) {}
   $("#remoteAudio").srcObject = null;
-  Object.assign(st, {pc: null, dc: null, stream: null, mic: null, analyser: null, role: null, talking: false, connected: false, wake: null, prev: null, peer: "Ami"});
+  Object.assign(st, {pc: null, dc: null, stream: null, rawStream: null, mic: null, src: null, voiceIn: null, jungle: null, ring: null, ringOsc: null, gate: null, dest: null, analyser: null, role: null, talking: false, transmitting: false, connected: false, wake: null, prev: null, peer: "Ami"});
   setRx(false); $("#meterTx").style.width = "0"; $("#meterRx").style.width = "0";
   ["#stPath", "#stRtt", "#stJitter", "#stLoss", "#stCodec", "#stIn", "#stOut"].forEach(s => $(s).textContent = "–");
 }
@@ -585,6 +670,8 @@ document.querySelectorAll("[data-cancel]").forEach(b => b.onclick = () => { rese
 $("#btnHangup").onclick = () => hangup(false);
 $("#btnUnmute").onclick = () => { audioCtx(); $("#remoteAudio").play().then(() => $("#btnUnmute").classList.add("hidden")).catch(() => {}); };
 $("#handsFree").onchange = e => { st.handsFree = e.target.checked; applyMode(); };
+st.voice = store("td_voice") || "normale"; applyVoice(st.voice);
+$("#voiceRow").addEventListener("click", e => { const b = e.target.closest(".vbtn"); if (!b) return; applyVoice(b.dataset.voice); store("td_voice", b.dataset.voice); });
 const ptt = $("#ptt");
 ptt.addEventListener("pointerdown", e => { e.preventDefault(); audioCtx(); try { ptt.setPointerCapture(e.pointerId); } catch (x) {} setTalk(true); });
 ["pointerup", "pointercancel", "lostpointercapture"].forEach(ev => ptt.addEventListener(ev, () => setTalk(false)));
@@ -611,7 +698,7 @@ document.addEventListener("visibilitychange", () => { if (document.visibilitySta
   }
 })();
 
-window.__td = {st, minifySdp, packPayload, unpackPayload, parseAnyCode, b45enc, b45dec};
+window.__td = {st, minifySdp, packPayload, unpackPayload, parseAnyCode, b45enc, b45dec, Jungle, applyVoice};
 })();
 </script>
 </body>
